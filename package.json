@@ -1,0 +1,13 @@
+{
+  "name": "elite-orthosport-residency",
+  "private": true,
+  "scripts": {
+    "install:all": "npm --prefix web install && npm --prefix tests install",
+    "dev": "npm --prefix web run dev",
+    "build": "npm --prefix web run build",
+    "test": "npm --prefix web test",
+    "test:rules": "firebase emulators:exec --project demo-residency --only firestore \"npm --prefix tests test\"",
+    "emulators": "firebase emulators:start --project demo-residency",
+    "deploy": "npm run build && firebase deploy --only hosting,firestore"
+  }
+}
