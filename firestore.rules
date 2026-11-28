@@ -1,0 +1,99 @@
+rules_version = '2';
+// Roles live in each person's users/{uid} document (role: faculty | resident, active: true | false).
+//   faculty  - sees and edits everything, scores write-ups, manages people
+//   resident - sees shared content, adds own events, sees only own write-ups and feedback
+// Anyone without an active users document (or signed out) can read nothing.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function profile() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function hasProfile() { return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)); }
+    function role() { return hasProfile() && profile().get('active', true) == true ? profile().get('role', '') : ''; }
+    function isFaculty() { return role() == 'faculty'; }
+    function isMember() { return role() == 'faculty' || role() == 'resident'; }
+
+    // People directory: names and roles are visible to program members.
+    // Faculty create and edit people. Nobody can change their own role or turn themselves off.
+    match /users/{userId} {
+      function validUser(d) {
+        return d.name is string && d.name.size() > 0 && d.name.size() <= 120
+          && d.email is string && d.role in ['faculty', 'resident'] && d.active is bool;
+      }
+      allow read: if isMember() || (signedIn() && uid() == userId);
+      allow create: if validUser(request.resource.data) && (
+          (isFaculty() && userId != uid())
+          // First-time setup: the first person to sign in may make themselves faculty, once.
+          || (signedIn() && userId == uid() && request.resource.data.role == 'faculty' && request.resource.data.active == true
+              && !exists(/databases/$(database)/documents/settings/setup)
+              && getAfter(/databases/$(database)/documents/settings/setup).data.owner == uid())
+          // Someone who has a login but no profile may ask for access. It starts switched off
+          // until faculty turn it on, so asking grants nothing by itself.
+          || (signedIn() && userId == uid() && request.resource.data.role == 'resident' && request.resource.data.active == false
+              && request.resource.data.requested == true && request.resource.data.email == request.auth.token.email));
+      allow update: if isFaculty() && validUser(request.resource.data)
+        && (userId != uid() || (request.resource.data.role == 'faculty' && request.resource.data.active == true));
+      allow delete: if false;
+    }
+
+    // Calendar events.
+    //   visibility 'everyone' - all members
+    //   visibility 'faculty'  - faculty only
+    //   visibility 'people'   - faculty plus uids listed in audience
+    // Residents may add their own events (ownerId == their uid, visibility 'everyone'),
+    // and change or delete only those.
+    match /events/{eventId} {
+      function validEvent(d) {
+        return d.title is string && d.title.size() > 0 && d.title.size() <= 300
+          && d.start is string && d.end is string
+          && d.visibility in ['everyone', 'faculty', 'people']
+          && d.audience is list && d.audience.size() <= 200;
+      }
+      function residentEvent(d) {
+        return d.ownerId == uid() && d.visibility == 'everyone' && d.audience.size() == 0;
+      }
+      allow read: if isFaculty()
+        || (isMember() && resource.data.visibility == 'everyone')
+        || (isMember() && resource.data.visibility == 'people' && uid() in resource.data.audience);
+      allow create: if validEvent(request.resource.data)
+        && (isFaculty() || (role() == 'resident' && residentEvent(request.resource.data)));
+      allow update: if validEvent(request.resource.data)
+        && (isFaculty() || (role() == 'resident' && resource.data.ownerId == uid() && residentEvent(request.resource.data)));
+      allow delete: if isFaculty() || (role() == 'resident' && resource.data.ownerId == uid());
+    }
+
+    // Slides/videos and literature: residents only read items that are released and not hidden.
+    match /media/{id} {
+      allow read: if isFaculty() || (isMember() && resource.data.hidden == false && resource.data.releaseAt <= request.time);
+      allow write: if isFaculty();
+    }
+    match /articles/{id} {
+      allow read: if isFaculty() || (isMember() && resource.data.hidden == false && resource.data.releaseAt <= request.time);
+      allow write: if isFaculty();
+    }
+
+    // Program settings (rubric, default mentor chart).
+    match /settings/{key} {
+      allow read: if isMember();
+      allow write: if isFaculty() && key != 'setup';
+      // Written once, together with the first faculty member's profile.
+      allow create: if key == 'setup' && signedIn() && request.resource.data.owner == uid()
+        && getAfter(/databases/$(database)/documents/users/$(uid())).data.role == 'faculty';
+    }
+
+    // Exam write-ups: each resident sees only their own; faculty see all.
+    match /writeups/{id} {
+      allow read: if isFaculty() || (isMember() && resource.data.residentId == uid());
+      allow create: if isMember() && request.resource.data.residentId == uid()
+        && request.resource.data.attested == true;
+      allow update: if isMember() && resource.data.residentId == uid() && request.resource.data.residentId == uid()
+        && !exists(/databases/$(database)/documents/feedback/$(id));
+      allow delete: if isFaculty();
+    }
+    // Feedback, keyed by write-up id. Residents read their own; only faculty write.
+    match /feedback/{writeupId} {
+      allow read: if isFaculty() || (isMember() && resource.data.residentId == uid());
+      allow write: if isFaculty();
+    }
+  }
+}
